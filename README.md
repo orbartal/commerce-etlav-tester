@@ -1434,6 +1434,10 @@ Synchronize admission, reservation, and relevant review updates within the singl
 Atomically reserve the slot before persisting and starting a new Task.
 Set allowNewTasks=false on admission; simultaneous requests must not start two Tasks.
 
+If Task creation fails before the TASK row is persisted,
+release the execution reservation and reevaluate allowNewTasks.
+If the durable database state is uncertain, keep admission blocked.
+
 | Event | Admission state |
 |---|---|
 | Startup or shutdown | false |
