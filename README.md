@@ -1394,6 +1394,9 @@ Create no report placeholder. Persist progress at each new invoked Step transiti
 Store current or last recorded Step index and name even after completion.
 Maintain temporary results, invocation counts, Step comments, and detailed errors in memory.
 
+Persist the status transition from RUNNING_SUCCESSFULLY to
+RUNNING_UNSUCCESSFULLY when the first failure occurs.
+
 The final TaskReportStep generates and persists the report near the end of execution.
 The generic executor then completes the Task.
 The terminal status, ended_at, and reviewed flag must be written in one SQL transaction.
