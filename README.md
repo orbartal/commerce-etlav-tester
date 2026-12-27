@@ -1295,6 +1295,108 @@ The final report records the observed validation results, including diagnostics 
 No Kafka or MinIO destructive cleanup occurs in teardown.
 An unsuccessful Test remains unreviewed and requires manual investigation and recovery.
 
+### 7.10 Test diagram
+
+First Test: Event Processing Subsystem. \
+The first test involves four microservices and two infrastructure services: \
+Microservices (Tester, InfraGate, Generator, Ingestor) and  infrastructure services (Kafka and MinIO). \
+The Tester uses REST APIs, while Kafka and MinIO provide their own APIs protocols. \
+The other microservices use different APIs protocols depending on the services they communicate with. \
+
+The Tester initiates the test, waits for event processing to complete, and then validates the results. \
+The Tester never communicates directly with Kafka or MinIO. \
+Instead, it communicates with InfraGate, which acts as an adapter for both infrastructure services. \
+The Tester uses pagination to retrieve events by index and verify data consistency across different services.
+
+```mermaid
+flowchart TB
+
+    subgraph SYSTEM["Event Processing Subsystem"]
+        direction LR
+
+        subgraph TS["Tester Service"]
+            T[Tester]
+            TN["Tester Scenario<br/>Task / Test"]
+        end
+
+        subgraph GS["Generator Service"]
+            G[Generator]
+            GN["Generator Scenario<br/>Dataset / Original Events"]
+        end
+
+        subgraph IS["Ingestor Service"]
+            I[Ingestor]
+            IN["Processed Event IDs<br/>Event Counters"]
+        end
+
+        subgraph FS["InfraGate Service"]
+            F[InfraGate]
+            FN["Enriched SQL Index<br/>Dataset IDs / Event IDs<br/>Kafka Admin API: inspect / reset"]
+        end
+
+        K[(Kafka)]
+        M[(MinIO)]
+
+        T -.->|1 - GET: Health / Scenario / Events| G
+        T -.->|2 - GET: Health / State / Event IDs| I
+        T -.->|3 - GET: Health / Status / Events| F
+
+        T -->|4 - POST: Publisher Control / Publish| G
+        T -->|5 - POST: Consumer Control / Reset| I
+        T -->|6 - POST / DELETE: Reset / Prepare / Delete| F
+
+        F -.->|7 - GET / LIST: Event Objects| M
+        F -->|8 - DELETE: Dataset Objects| M
+
+        G -->|9 - Publish: Original Events| K
+        K -.->|10 - Consume: Original Events| I
+        I -->|11 - PUT: Store Event Objects| M
+        K -.->|12 - Consume: Enrichment / Validation| F
+    end
+
+    subgraph LEGEND["Legend"]
+        direction TB
+
+        subgraph REST["REST API"]
+            R1[Caller] -->|POST / PUT / DELETE| R2[Receiver]
+            R1 -.->|GET| R2
+        end
+
+        subgraph KAFKA["Kafka Client"]
+            KP[Publisher] -->|Publish| KB[(Kafka)]
+            KB -.->|Consume| KC[Consumer]
+        end
+
+        subgraph S3["MinIO S3 API"]
+            S1[Caller] -->|POST / PUT / DELETE| S2[(MinIO)]
+            S1 -.->|GET / LIST| S2
+        end
+
+        subgraph SHAPES["Services and Information"]
+            LS[Microservice]
+            LI[(Infrastructure)]
+            LN[Contextual Note]
+        end
+
+        ORDER["Numbers indicate first use of each line.<br/>Repeated calls reuse the same line."]
+    end
+
+    SYSTEM ~~~ LEGEND
+
+    classDef service fill:#f8fafc,stroke:#8a9eaf,color:#152638
+    classDef infra fill:#e8eff5,stroke:#8a9eaf,color:#152638
+    classDef note fill:#fff3cd,stroke:#c9a227,color:#664d03
+
+    class T,G,I,F,LS service
+    class K,M,LI,KB,S2 infra
+    class TN,GN,IN,FN,LN note
+
+    linkStyle 0,1,2,3,4,5,12,13 stroke:#2563eb,stroke-width:2px
+    linkStyle 8,9,11,14,15 stroke:#ea580c,stroke-width:2px
+    linkStyle 6,7,10,16,17 stroke:#16a34a,stroke-width:2px
+```
+
+
 ## 8. Persistence and Recovery
 
 ### 8.1 Database Ownership
