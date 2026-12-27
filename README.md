@@ -1339,14 +1339,14 @@ flowchart TB
 
         T -.->|1 - GET: Health / Scenario / Events| G
         T -.->|2 - GET: Health / State / Event IDs| I
-        T -.->|3 - GET: Health / State / Events| F
+        T -.->|3 - GET: Health / Status / Events| F
 
         T -->|4 - POST: Publisher Control / Publish| G
         T -->|5 - POST: Consumer Control / Reset| I
         T -->|6 - POST / DELETE: Reset / Prepare / Delete| F
 
-        F -.->|6 - GET / LIST: Event Objects| M
-        F -->|7 - DELETE: Dataset Objects| M
+        F -.->|7 - GET / LIST: Event Objects| M
+        F -->|8 - DELETE: Dataset Objects| M
 
         G -->|9 - Publish: Original Events| K
         K -.->|10 - Consume: Original Events| I
