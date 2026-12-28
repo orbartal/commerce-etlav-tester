@@ -1614,12 +1614,12 @@ sequenceDiagram
     and Step 13 - Separate cleanup polling
         loop Wait for completion
             T->>F: KG2A2 GET status
-            F-->>T: Current status; require NOT_ENRICHED to finish
+            F-->>T: Current status - require NOT_ENRICHED to finish
         end
     end
     T->>F: 14 - KG1A2 GET empty
     F-->>T: empty=true
-    T->>F: 15 - MG1A4 submit MinIO Clean Job
+    T->>F: 15 - MG1A4 submit Clean Job
     F-->>T: 202 Accepted
     par MinIO Clean Job
         F->>M: Delete dataset objects and verify emptiness
@@ -1627,7 +1627,7 @@ sequenceDiagram
     and Step 16 - Separate cleanup polling
         loop Wait for completion
             T->>F: MG2A2 GET status
-            F-->>T: Current status; require NOT_ENRICHED to finish
+            F-->>T: Current status - require NOT_ENRICHED to finish
         end
     end
     T->>F: 17 - MG1A3 GET empty
@@ -1655,10 +1655,10 @@ sequenceDiagram
     and Step 28 - Separate enrichment polling
         loop Wait for completion
             T->>F: KG2A2 GET status
-            F-->>T: Current status; require READY to finish
+            F-->>T: Current status - require READY to finish
         end
     end
-    T->>F: 29 - MG2A1 submit MinIO Build Job
+    T->>F: 29 - MG2A1 submit Build Job
     F-->>T: 202 Accepted
     par MinIO Build Job
         F->>M: S3 list dataset object keys
@@ -1666,7 +1666,7 @@ sequenceDiagram
     and Step 30 - Separate enrichment polling
         loop Wait for completion
             T->>F: MG2A2 GET status
-            F-->>T: Current status; require READY to finish
+            F-->>T: Current status - require READY to finish
         end
     end
     loop Step 31 - Kafka summary pages
