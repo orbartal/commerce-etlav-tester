@@ -526,9 +526,9 @@ The Test owns its phase boundaries. Ordinary TaskSteps have no phase property.
 Phase grouping is reporting metadata, not an execution mechanism.
 Each Test defines its own plan; no ordinary setup or teardown Step is universally mandatory.
 
-The first E2E Test has 39 logical Steps and `new TestPhases(18, 33)`.
-Steps 1–33 use ON_SUCCESS; Steps 34–39 use ALWAYS.
-The plan includes the report Step at index 39.
+The first E2E Test has 42 logical Steps and `new TestPhases(21, 36)`.
+Steps 1–36 use ON_SUCCESS; Steps 37–42 use ALWAYS.
+The plan includes the report Step at index 42.
 
 ### 5.3 Admission and Completion
 
@@ -581,8 +581,10 @@ The Test does not claim complete original-payload equality.
 
 InfraGate returns a common event representation containing eventId, datasetId, payload, and metadata.
 Compare the selected original event fields inside payload and validate the enclosing identity.
-Kafka metadata supplies partition and offset; MinIO metadata is storage-specific.
-Tester does not directly parse Kafka records or MinIO storage envelopes.
+Kafka metadata supplies the partition and offset used for the ordering check.
+MinIO metadata supplies bucket, objectKey, ingestedAt, and storedAt.
+InfraGate validates required storage metadata during detail retrieval. Invalid metadata fails the API call.
+Tester does not introduce new business comparisons for those timestamps or directly parse storage envelopes.
 
 ### 6.3 Ingestor Validation
 
@@ -616,26 +618,42 @@ Kafka offsets do not have to start at zero, be contiguous, or equal eventSequenc
 Do not sort Kafka records by eventSequence before checking actual order.
 A duplicate record in Kafka is a failure, unlike a repeated delivery of the same record to Ingestor.
 MinIO may overwrite the object with the same event ID; the Test validates final objects, not a write history.
+InfraGate returns MinIO event IDs in lexicographic object-key order, not necessarily eventSequence order.
+Retrieve each expected event's details before sorting the projections by eventSequence in Tester.
 Logical MinIO ordering does not establish chronological write order.
 
-Use InfraGate's prepared summary API for IDs and the paginated event-detail API for original payload and metadata.
-Inspect totalCount, responseCount, and returned items; do not hide duplicates by prematurely converting them to a set.
+Use InfraGate's event-summary APIs (KG3A1, MG3A1) for IDs after successful enrichment.
+Use the paginated details-by-ID APIs (KG3A2, MG3A2) for original payload and metadata.
+Both response envelopes contain index, size, totalCount, responseCount, and items.
+For summary pages, require totalCount=N, responseCount=items.length, and consistent paging.
+For each expected ID, request details at index=0; require totalCount=1 and responseCount=1.
+The default sizes are 100 for summaries and 10 for details; an explicit configured size must be from 1 through 1000.
+A valid out-of-range page is empty with its unchanged totalCount; an unknown detail ID returns HTTP 404.
+Do not hide duplicates by prematurely converting IDs to a set.
 A missing requested event or more than one match is a validation failure in this clean Test.
+
+A summary page of 100 MinIO IDs is not a batch payload request.
+MG3A2 targets one event UUID per call, and MinIO supplies one object payload per object GET.
+For 100 IDs, use one summary request when size=100 and then 100 separate detail requests.
+Each detail invocation makes at most one REST request; no batch API or parallel retrieval is required.
 
 ### 6.5 Stability and Validation Policy
 
-Disable Generator and verify that Ingestor is quiescent before starting InfraGate preparation.
-Keep the selected data stable during preparation and all subsequent validation reads.
-No other writer or destructive operation may modify the selected test scopes.
+Disable Generator publication and Ingestor consumption and establish quiescence before cleanup.
+Keep the scopes free of other writers and conflicting jobs throughout the Test.
+After publication and processing, disable both again and establish quiescence before enrichment.
+Keep the selected data stable during enrichment and all subsequent validation reads.
 Tester is responsible for this stable-data guarantee.
 InfraGate detects only changes it can observe through its own contracts.
 
-InfraGate allows one active preparation across Kafka and MinIO.
-Prepare Kafka and wait for readiness before preparing MinIO.
-Only read prepared data after successful preparation.
+InfraGate allows one active Build or Clean Job across Kafka and MinIO using its shared executor.
+Complete Kafka cleanup and verify emptiness before submitting MinIO cleanup.
+After processing finishes, build the Kafka index and wait for READY before submitting the MinIO Build Job.
+Only read events after both Build Jobs succeed.
 
 Stop normal validation at the first detected discrepancy.
 Do not collect all possible mismatches in MVP.
+An HTTP error, invalid response, failed job, exhausted polling limit, or event discrepancy fails the corresponding Step.
 Always consider teardown Steps afterward.
 Record only actual observations and completed checks in the final report.
 
@@ -646,17 +664,17 @@ Record only actual observations and completed checks in the final report.
 The first registered Scenario has type TEST. The examples use the name `test simple events`.
 Use its actual registered name and UUID consistently.
 It maps to one configured Generator Scenario and event publication rate.
-Its registration contains `numberOfSteps = 39`, including the report Step.
+Its registration contains `numberOfSteps = 42`, including the report Step.
 
 | Phase | Indexes | Count | Execution policy |
 |---|---|---|---|
-| SETUP | 1–17 | 17 | ON_SUCCESS |
-| SCENARIO | 18–33 | 16 | ON_SUCCESS |
-| TEARDOWN | 34–39 | 6 | ALWAYS |
+| SETUP | 1–20 | 20 | ON_SUCCESS |
+| SCENARIO | 21–36 | 16 | ON_SUCCESS |
+| TEARDOWN | 37–42 | 6 | ALWAYS |
 
-The constructor receives 38 ordinary Steps and one TestTestReport.
+The constructor receives 41 ordinary Steps and one TestTestReport.
 Every operation in the plan uses the external service's existing REST contract.
-No new Generator, Ingestor, or InfraGate endpoint is introduced by this plan.
+Use the finalized InfraGate APIs, including the shared validity query and asynchronous cleanup and enrichment.
 
 ### 7.2 Step Behavior and Budget
 
@@ -665,7 +683,7 @@ No new Generator, Ingestor, or InfraGate endpoint is introduced by this plan.
 | SINGLE | One REST request; evaluate HTTP and business result. | None by default. |
 | PAGINATION | Request one page and validate or retain its accepted results. | REPEAT_IMMEDIATELY until complete. |
 | PER EVENT | Request one expected event's details and validate or retain results. | REPEAT_IMMEDIATELY until complete. |
-| POLLING | Query one service/preparation state and evaluate one condition. | REPEAT_DELAY while legitimately in progress. |
+| POLLING | Query one service state or enrichment status and evaluate one condition. | REPEAT_DELAY while legitimately in progress. |
 | LOCAL | Evaluate already collected data without a REST request. | None by default. |
 | REPORT | Generate and persist one final report. | None by default. |
 
@@ -674,55 +692,64 @@ For N expected events and page size P, the nominal pagination budget is max(1, c
 Give each detail Step enough invocations for N expected detail requests.
 Configure budgets from the selected Scenario's maximum expected event count and the relevant API page size.
 For an empty expected series, complete the detail iteration locally without a nonexistent event request.
-Step 18 uses a longer configured invocation timeout based on the event count and publication rate.
+Step 21 uses a longer configured invocation timeout based on the event count and publication rate.
+InfraGate REST operations have a 20-second default timeout; each Build or Clean Job has a 5-minute default timeout.
+These are different limits. A submission or status query uses a normal invocation timeout, not the background job timeout.
+The existing 30-second Step invocation timeout allows for the default InfraGate REST timeout and transport overhead.
+The 20-invocation polling budget with 30-second delays covers the default 5-minute job timeout with margin.
+When the InfraGate timeouts or publication rate change, configure sufficient client, Step, and Task execution budgets.
+Do not hold an invocation open for the entire background job.
 Generator disable requests may also need a larger invocation timeout.
 These budgets are static Scenario execution configuration, not REST creation request parameters.
 
 ### 7.3 Ordered Step List
 
-| Index | Phase | Step | Behavior | Policy |
-|---:|---|---|---|---|
-| 1 | SETUP | Check Generator readiness | SINGLE | ON_SUCCESS |
-| 2 | SETUP | Check Ingestor readiness | SINGLE | ON_SUCCESS |
-| 3 | SETUP | Check InfraGate readiness | SINGLE | ON_SUCCESS |
-| 4 | SETUP | Retrieve Generator Scenario and expected dataset data | SINGLE | ON_SUCCESS |
-| 5 | SETUP | Retrieve expected event IDs from Generator | PAGINATION | ON_SUCCESS |
-| 6 | SETUP | Retrieve expected event details from Generator | PER EVENT | ON_SUCCESS |
-| 7 | SETUP | Disable Generator publication | SINGLE | ON_SUCCESS |
-| 8 | SETUP | Disable Ingestor consumption | SINGLE | ON_SUCCESS |
-| 9 | SETUP | Verify Ingestor is stopped and valid | POLLING | ON_SUCCESS |
-| 10 | SETUP | Reset Ingestor processing data | SINGLE | ON_SUCCESS |
-| 11 | SETUP | Verify Ingestor data is empty | SINGLE | ON_SUCCESS |
-| 12 | SETUP | Reset selected Kafka topic through InfraGate | SINGLE | ON_SUCCESS |
-| 13 | SETUP | Verify Kafka topic is empty | SINGLE | ON_SUCCESS |
-| 14 | SETUP | Delete selected MinIO dataset and confirm emptiness | SINGLE | ON_SUCCESS |
-| 15 | SETUP | Enable Ingestor consumption | SINGLE | ON_SUCCESS |
-| 16 | SETUP | Verify Ingestor is running and valid | POLLING | ON_SUCCESS |
-| 17 | SETUP | Enable Generator publication | SINGLE | ON_SUCCESS |
-| 18 | SCENARIO | Publish Generator Scenario and validate result | SINGLE | ON_SUCCESS |
-| 19 | SCENARIO | Disable Generator publication | SINGLE | ON_SUCCESS |
-| 20 | SCENARIO | Wait for expected Ingestor unique-event count | POLLING | ON_SUCCESS |
-| 21 | SCENARIO | Disable Ingestor consumption | SINGLE | ON_SUCCESS |
-| 22 | SCENARIO | Verify Ingestor stopped and validate final counters | POLLING | ON_SUCCESS |
-| 23 | SCENARIO | Retrieve and validate Ingestor event identities | PAGINATION | ON_SUCCESS |
-| 24 | SCENARIO | Submit Kafka preparation through InfraGate | SINGLE | ON_SUCCESS |
-| 25 | SCENARIO | Wait for Kafka preparation to complete | POLLING | ON_SUCCESS |
-| 26 | SCENARIO | Submit MinIO preparation through InfraGate | SINGLE | ON_SUCCESS |
-| 27 | SCENARIO | Wait for MinIO preparation to complete | POLLING | ON_SUCCESS |
-| 28 | SCENARIO | Retrieve and validate Kafka event summaries | PAGINATION | ON_SUCCESS |
-| 29 | SCENARIO | Retrieve and validate Kafka event details | PER EVENT | ON_SUCCESS |
-| 30 | SCENARIO | Validate Kafka event ordering | LOCAL | ON_SUCCESS |
-| 31 | SCENARIO | Retrieve and validate MinIO event summaries | PAGINATION | ON_SUCCESS |
-| 32 | SCENARIO | Retrieve and validate MinIO event details | PER EVENT | ON_SUCCESS |
-| 33 | SCENARIO | Validate MinIO logical event ordering | LOCAL | ON_SUCCESS |
-| 34 | TEARDOWN | Disable Generator publication | SINGLE | ALWAYS |
-| 35 | TEARDOWN | Disable Ingestor consumption | SINGLE | ALWAYS |
-| 36 | TEARDOWN | Verify Ingestor has stopped processing | POLLING | ALWAYS |
-| 37 | TEARDOWN | Verify no Test-initiated Kafka preparation is active | POLLING | ALWAYS |
-| 38 | TEARDOWN | Verify no Test-initiated MinIO preparation is active | POLLING | ALWAYS |
-| 39 | TEARDOWN | Generate and persist final report | REPORT | ALWAYS |
+| Index | Phase | Step | Behavior | Policy | InfraGate API |
+|---:|---|---|---|---|---|
+| 1 | SETUP | Check Generator readiness | SINGLE | ON_SUCCESS | — |
+| 2 | SETUP | Check Ingestor readiness | SINGLE | ON_SUCCESS | — |
+| 3 | SETUP | Check InfraGate global validity | SINGLE | ON_SUCCESS | GG1A2 |
+| 4 | SETUP | Retrieve Generator Scenario and expected dataset data | SINGLE | ON_SUCCESS | — |
+| 5 | SETUP | Retrieve expected event IDs from Generator | PAGINATION | ON_SUCCESS | — |
+| 6 | SETUP | Retrieve expected event details from Generator | PER EVENT | ON_SUCCESS | — |
+| 7 | SETUP | Disable Generator publication | SINGLE | ON_SUCCESS | — |
+| 8 | SETUP | Disable Ingestor consumption | SINGLE | ON_SUCCESS | — |
+| 9 | SETUP | Verify Ingestor is stopped and valid | POLLING | ON_SUCCESS | — |
+| 10 | SETUP | Reset Ingestor processing data | SINGLE | ON_SUCCESS | — |
+| 11 | SETUP | Verify Ingestor data is empty | SINGLE | ON_SUCCESS | — |
+| 12 | SETUP | Submit Kafka Clean Job | SINGLE | ON_SUCCESS | KG1A3 |
+| 13 | SETUP | Wait for Kafka Clean Job | POLLING | ON_SUCCESS | KG2A2 |
+| 14 | SETUP | Verify Kafka emptiness | SINGLE | ON_SUCCESS | KG1A2 |
+| 15 | SETUP | Submit MinIO Clean Job | SINGLE | ON_SUCCESS | MG1A4 |
+| 16 | SETUP | Wait for MinIO Clean Job | POLLING | ON_SUCCESS | MG2A2 |
+| 17 | SETUP | Verify MinIO emptiness | SINGLE | ON_SUCCESS | MG1A3 |
+| 18 | SETUP | Enable Ingestor consumption | SINGLE | ON_SUCCESS | — |
+| 19 | SETUP | Verify Ingestor is running and valid | POLLING | ON_SUCCESS | — |
+| 20 | SETUP | Enable Generator publication | SINGLE | ON_SUCCESS | — |
+| 21 | SCENARIO | Publish Generator Scenario and validate result | SINGLE | ON_SUCCESS | — |
+| 22 | SCENARIO | Disable Generator publication | SINGLE | ON_SUCCESS | — |
+| 23 | SCENARIO | Wait for expected Ingestor unique-event count | POLLING | ON_SUCCESS | — |
+| 24 | SCENARIO | Disable Ingestor consumption | SINGLE | ON_SUCCESS | — |
+| 25 | SCENARIO | Verify Ingestor stopped and validate final counters | POLLING | ON_SUCCESS | — |
+| 26 | SCENARIO | Retrieve and validate Ingestor event identities | PAGINATION | ON_SUCCESS | — |
+| 27 | SCENARIO | Submit Kafka Build Job | SINGLE | ON_SUCCESS | KG2A1 |
+| 28 | SCENARIO | Wait for Kafka Build Job | POLLING | ON_SUCCESS | KG2A2 |
+| 29 | SCENARIO | Submit MinIO Build Job | SINGLE | ON_SUCCESS | MG2A1 |
+| 30 | SCENARIO | Wait for MinIO Build Job | POLLING | ON_SUCCESS | MG2A2 |
+| 31 | SCENARIO | Retrieve and validate Kafka event summaries | PAGINATION | ON_SUCCESS | KG3A1 |
+| 32 | SCENARIO | Retrieve and validate Kafka event details | PER EVENT | ON_SUCCESS | KG3A2 |
+| 33 | SCENARIO | Validate Kafka event ordering | LOCAL | ON_SUCCESS | — |
+| 34 | SCENARIO | Retrieve and validate MinIO event summaries | PAGINATION | ON_SUCCESS | MG3A1 |
+| 35 | SCENARIO | Retrieve and validate MinIO event details | PER EVENT | ON_SUCCESS | MG3A2 |
+| 36 | SCENARIO | Validate MinIO logical event ordering | LOCAL | ON_SUCCESS | — |
+| 37 | TEARDOWN | Disable Generator publication | SINGLE | ALWAYS | — |
+| 38 | TEARDOWN | Disable Ingestor consumption | SINGLE | ALWAYS | — |
+| 39 | TEARDOWN | Verify Ingestor has stopped processing | POLLING | ALWAYS | — |
+| 40 | TEARDOWN | Verify no Test-initiated Kafka job remains active | POLLING | ALWAYS | KG2A2 |
+| 41 | TEARDOWN | Verify no Test-initiated MinIO job remains active | POLLING | ALWAYS | MG2A2 |
+| 42 | TEARDOWN | Generate and persist final report | REPORT | ALWAYS | — |
 
-The following contracts define the actions, pass conditions, and repeat behavior for all 39 Steps.
+The following contracts define the actions, pass conditions, and repeat behavior for all 42 Steps.
 
 ### 7.4 Setup Step Contracts
 
@@ -742,12 +769,15 @@ A failed readiness check fails the Step and stops later normal execution.
 Call the existing readiness or health interface. A healthy application process does not necessarily prove that
 Ingestor's event-processing state is valid. Step 09 checks that operational condition.
 
-#### Step 3 — Check InfraGate readiness
+#### Step 3 — Check InfraGate global validity
 
 **Behavior:** SINGLE  
 **Service:** InfraGate  
+**API:** GG1A2 — GET `/api/v1/state`
 
-Call the existing readiness or health interface. Require the application and its required infrastructure access to be ready.
+Require HTTP 200 and `valid=true`. A successful HTTP response containing valid=false fails the Step.
+The global validity flag is independent of service health. GG1A1 is not a separate Step in this Test.
+Tester cannot modify InfraGate validity. Restore invalid InfraGate manually through a successful restart after investigation.
 
 #### Step 4 — Retrieve Generator Scenario and expected dataset data
 
@@ -859,46 +889,101 @@ Do not confuse this reset with deletion of Kafka or MinIO data.
 
 Query the approved emptiness operation. Require a positive empty result.
 
-#### Step 12 — Reset selected Kafka topic through InfraGate
+#### Step 12 — Submit Kafka Clean Job
 
 **Behavior:** SINGLE  
 **Service:** InfraGate Kafka adapter  
+**API:** KG1A3 — DELETE events
 
-Reset the configured topic using the existing InfraGate operation.
+Submit a Clean Job for the configured topic after Generator and Ingestor are quiescent.
+Record the Clean Job attempt before sending the request, even if no response is received.
+The API receives no request body. Require HTTP 202 Accepted with no response body.
+A job conflict, rejection, timeout, or other request failure fails the Step.
+Do not wait for completion within this invocation and do not assume that HTTP 202 certifies deletion.
+The worker deletes source records or objects and the associated SQL enrichment data.
+Do not delete or recreate the topic or require offsets to reset to zero.
 
-Require that the service accepts and completes the reset as defined by its contract.
+#### Step 13 — Wait for Kafka Clean Job
 
-No conflicting preparation or writer may modify the selected scope. If the reset cannot proceed because the scope is
-busy, fail setup.
+**Behavior:** POLLING  
+**Service:** InfraGate Kafka adapter  
+**API:** KG2A2 — GET enrichment status
 
-Kafka offsets need not restart at zero. Do not add an offset-zero requirement.
+Query the selected resource's enrichment status once per invocation.
+Require HTTP 200, the requested resource identity, and a valid status response.
 
-#### Step 13 — Verify Kafka topic is empty
+- DELETING: return REPEAT_DELAY.
+- NOT_ENRICHED: succeed and proceed to Step 14.
+- FAILED: fail and retain the diagnostic message if present.
+- Any unexpected status, malformed response, request failure, or exhausted polling budget: fail.
+
+A status response is not an emptiness confirmation.
+The independent emptiness query in the next Step is mandatory.
+
+#### Step 14 — Verify Kafka emptiness
 
 **Behavior:** SINGLE  
 **Service:** InfraGate Kafka adapter  
+**API:** KG1A2 — GET empty
 
-Query the topic emptiness operation. Require no readable records in the selected topic.
+Query the Kafka topic directly through InfraGate's independent emptiness API.
+The adapter requires equal beginning and exclusive end offsets in every partition; no SQL index or event scan is needed.
+Require HTTP 200 for the requested resource and `empty=true`.
+An unsuccessful query or empty=false fails the Step. Do not infer emptiness from enrichment status or SQL count.
+Complete Kafka cleanup before submitting the MinIO Clean Job.
 
-#### Step 14 — Delete selected MinIO dataset and confirm emptiness
+#### Step 15 — Submit MinIO Clean Job
 
 **Behavior:** SINGLE  
 **Service:** InfraGate MinIO adapter  
+**API:** MG1A4 — DELETE events
 
-Delete only the dataset identified by the Generator Scenario.
+Start only after Steps 12–14 succeed.
+Submit a Clean Job for the configured bucket and expected dataset UUID after Generator and Ingestor are quiescent.
+Record the Clean Job attempt before sending the request, even if no response is received.
+The API receives no request body. Require HTTP 202 Accepted with no response body.
+A job conflict, rejection, timeout, or other request failure fails the Step.
+Do not wait for completion within this invocation and do not assume that HTTP 202 certifies deletion.
+The worker deletes source records or objects and the associated SQL enrichment data.
+Delete only the selected dataset. Preserve unrelated datasets, buckets and Generator source data.
 
-Use the deletion response's approved empty confirmation. Require the target dataset to be empty.
+#### Step 16 — Wait for MinIO Clean Job
 
-Preserve unrelated datasets, buckets and Generator source data.
+**Behavior:** POLLING  
+**Service:** InfraGate MinIO adapter  
+**API:** MG2A2 — GET enrichment status
 
-#### Step 15 — Enable Ingestor consumption
+Query the selected resource's enrichment status once per invocation.
+Require HTTP 200, the requested resource identity, and a valid status response.
+
+- DELETING: return REPEAT_DELAY.
+- NOT_ENRICHED: succeed and proceed to Step 17.
+- FAILED: fail and retain the diagnostic message if present.
+- Any unexpected status, malformed response, request failure, or exhausted polling budget: fail.
+
+A status response is not an emptiness confirmation.
+The independent emptiness query in the next Step is mandatory.
+
+#### Step 17 — Verify MinIO emptiness
+
+**Behavior:** SINGLE  
+**Service:** InfraGate MinIO adapter  
+**API:** MG1A3 — GET empty
+
+Query the MinIO dataset directly through InfraGate's independent emptiness API.
+It checks the exact dataset UUID prefix in the existing bucket. An absent dataset is empty; an absent bucket is an error.
+Require HTTP 200 for the requested resource and `empty=true`.
+An unsuccessful query or empty=false fails the Step. Do not infer emptiness from enrichment status or SQL count.
+Both cleanups and emptiness checks must succeed before enabling Ingestor consumption.
+
+#### Step 18 — Enable Ingestor consumption
 
 **Behavior:** SINGLE  
 **Service:** Ingestor  
 
 Use the consumer enable operation with enable=true. Require successful acceptance.
 
-#### Step 16 — Verify Ingestor is running and valid
+#### Step 19 — Verify Ingestor is running and valid
 
 **Behavior:** POLLING  
 **Service:** Ingestor  
@@ -909,7 +994,7 @@ Require the consumer to be enabled and Ingestor ready and valid. Fail promptly i
 
 Return REPEAT_DELAY only while a legitimate transition is in progress.
 
-#### Step 17 — Enable Generator publication
+#### Step 20 — Enable Generator publication
 
 **Behavior:** SINGLE  
 **Service:** Generator  
@@ -918,12 +1003,11 @@ Use the publisher enable operation with enable=true.
 
 This authorizes the subsequent publication request. It does not itself publish the selected Scenario.
 
-After Step 17 completes, setup is finished.
-
+After Step 20 completes, setup is finished.
 
 ### 7.5 Scenario Step Contracts
 
-#### Step 18 — Publish Generator Scenario and validate result
+#### Step 21 — Publish Generator Scenario and validate result
 
 **Behavior:** SINGLE, longer configured invocation timeout  
 **Service:** Generator  
@@ -936,7 +1020,7 @@ Require successful publication completion, not merely HTTP success. Require publ
 
 A STOPPED or incomplete publication result fails the Test. Record the publication outcome and observed count for the report.
 
-#### Step 19 — Disable Generator publication
+#### Step 22 — Disable Generator publication
 
 **Behavior:** SINGLE  
 **Service:** Generator  
@@ -945,7 +1029,7 @@ Disable the publisher and require successful termination of publication accordin
 
 This prevents further writes to the selected Kafka topic during the subsequent processing and validation window.
 
-#### Step 20 — Wait for expected Ingestor unique-event count
+#### Step 23 — Wait for expected Ingestor unique-event count
 
 **Behavior:** POLLING  
 **Service:** Ingestor  
@@ -955,7 +1039,7 @@ Query the Ingestor state and counters while consumption remains enabled.
 Require valid Ingestor state and failedEventCount = 0.
 
 - uniqueEventCount < N: continue polling while valid.
-- uniqueEventCount = N: succeed and proceed to Step 21.
+- uniqueEventCount = N: succeed and proceed to Step 24.
 - uniqueEventCount > N: fail immediately.
 
 Any failed processing counter or invalid Ingestor state is a failure. Reaching N does not alone prove that all
@@ -963,16 +1047,16 @@ processing is quiescent.
 
 Store observed counter information for the report.
 
-#### Step 21 — Disable Ingestor consumption
+#### Step 24 — Disable Ingestor consumption
 
 **Behavior:** SINGLE  
 **Service:** Ingestor  
 
 Disable the consumer so it cannot start another event.
 
-The API response does not prove the current event has finished. Proceed to Step 22 to check final state and counters.
+The API response does not prove the current event has finished. Proceed to Step 25 to check final state and counters.
 
-#### Step 22 — Verify Ingestor stopped and validate final counters
+#### Step 25 — Verify Ingestor stopped and validate final counters
 
 **Behavior:** POLLING  
 **Service:** Ingestor  
@@ -995,7 +1079,7 @@ The consumed and stored counters are diagnostic only. They are not required to e
 
 Fail if the final unique count or failed count is incorrect. A state query timeout or exhausted polling limit is a Test failure.
 
-#### Step 23 — Retrieve and validate Ingestor event identities
+#### Step 26 — Retrieve and validate Ingestor event identities
 
 **Behavior:** PAGINATION  
 **Service:** Ingestor  
@@ -1010,61 +1094,73 @@ Record the comparison result if performed.
 
 No full payload comparison is required through Ingestor. MinIO payload validation occurs through InfraGate.
 
-#### Step 24 — Submit Kafka preparation through InfraGate
+#### Step 27 — Submit Kafka Build Job
 
 **Behavior:** SINGLE  
 **Service:** InfraGate Kafka adapter  
+**API:** KG2A1 — POST prepare
 
-Submit the existing preparation operation for the configured topic.
+Start only after Step 26 succeeds and the selected data is stable.
+Submit a Build Job for the configured topic.
+Record the Build Job attempt before sending the request, including attempts that may time out.
+Require HTTP 202 Accepted with no response body. Do not wait for completion in the submission Step.
+A job conflict, rejection, timeout, or other request failure fails the Step.
+InfraGate shares one background job executor across both adapters.
+Keep the selected source data stable through enrichment and validation.
 
-Record that the preparation request has been attempted before submitting it. This permits teardown to check possible
-remote activity after a timeout.
-
-An accepted preparation is not necessarily complete.
-
-The selected data must remain stable from this point through validation.
-
-#### Step 25 — Wait for Kafka preparation to complete
+#### Step 28 — Wait for Kafka Build Job
 
 **Behavior:** POLLING  
 **Service:** InfraGate Kafka adapter  
+**API:** KG2A2 — GET enrichment status
 
-Query the preparation state using its existing contract.
+Query the selected resource once per invocation. Require HTTP 200, matching resource identity, and valid status.
 
-Succeed when preparation is ready. Fail on a failed preparation or exhausted polling budget. Continue with REPEAT_DELAY
-only while preparation is active.
+- ENRICHING: return REPEAT_DELAY.
+- READY: require totalCount=N, retain the observed count, and succeed.
+- FAILED: fail and retain the diagnostic message if present.
+- Any unexpected status, malformed response, request failure, or exhausted polling budget: fail.
 
-Do not initiate the MinIO preparation until Kafka preparation succeeds.
+Do not submit the MinIO Build Job until this polling Step succeeds.
+The background job timeout is distinct from this Step's per-invocation timeout and polling budget.
 
-#### Step 26 — Submit MinIO preparation through InfraGate
+#### Step 29 — Submit MinIO Build Job
 
 **Behavior:** SINGLE  
 **Service:** InfraGate MinIO adapter  
+**API:** MG2A1 — POST prepare
 
-Submit preparation for the selected bucket and dataset.
+Start only after Step 28 succeeds.
+Submit a Build Job for the selected bucket and dataset.
+Record the Build Job attempt before sending the request, including attempts that may time out.
+Require HTTP 202 Accepted with no response body. Do not wait for completion in the submission Step.
+A job conflict, rejection, timeout, or other request failure fails the Step.
+InfraGate shares one background job executor across both adapters.
+Keep the selected source data stable through enrichment and validation.
 
-Record the attempt before making the external request.
-
-InfraGate permits only one active preparation across Kafka and MinIO. Preparation begins only after Step 25 succeeded.
-
-#### Step 27 — Wait for MinIO preparation to complete
+#### Step 30 — Wait for MinIO Build Job
 
 **Behavior:** POLLING  
 **Service:** InfraGate MinIO adapter  
+**API:** MG2A2 — GET enrichment status
 
-Query the MinIO preparation state.
+Query the selected resource once per invocation. Require HTTP 200, matching resource identity, and valid status.
 
-Succeed when ready. Fail on a failed preparation, invalid response or exhausted polling budget. Return REPEAT_DELAY
-while preparation continues.
+- ENRICHING: return REPEAT_DELAY.
+- READY: require totalCount=N, retain the observed count, and succeed.
+- FAILED: fail and retain the diagnostic message if present.
+- Any unexpected status, malformed response, request failure, or exhausted polling budget: fail.
 
-No prepared data may be modified before or during the following reads.
+Do not begin event retrieval until both Build Jobs have succeeded.
+The background job timeout is distinct from this Step's per-invocation timeout and polling budget.
 
-#### Step 28 — Retrieve and validate Kafka event summaries
+#### Step 31 — Retrieve and validate Kafka event summaries
 
 **Behavior:** PAGINATION  
 **Service:** InfraGate Kafka adapter  
+**API:** KG3A1 — GET event summaries
 
-Read one page from the prepared Kafka event summary per invocation.
+Read one page from the enriched Kafka event summary per invocation.
 
 Require exactly N Kafka records in the selected topic. Compare the complete event ID collection to the expected IDs.
 
@@ -1073,12 +1169,15 @@ its payload equals the expected event payload.
 
 Do not confuse duplicate Kafka records with repeated delivery of one existing Kafka record to Ingestor.
 
-#### Step 29 — Retrieve and validate Kafka event details
+Apply the summary paging contract in Section 6.4. Use REPEAT_IMMEDIATELY for the next page.
+
+#### Step 32 — Retrieve and validate Kafka event details
 
 **Behavior:** PER EVENT  
 **Service:** InfraGate Kafka adapter  
+**API:** KG3A2 — GET event details by event ID
 
-For each expected event ID, retrieve its details using the prepared read API.
+For each expected event ID, retrieve its details using the enriched detail API.
 
 The clean first Test requires exactly one Kafka record per expected ID. A zero-match or multiple-match result fails validation.
 
@@ -1089,7 +1188,10 @@ Do not compare source-specific metadata to the Generator payload. Do not compare
 
 Record the observed selected-field comparison result.
 
-#### Step 30 — Validate Kafka event ordering
+Use index=0 and the details pagination contract; require exactly one normalized event item.
+Return REPEAT_IMMEDIATELY until all expected IDs have been checked, one REST call per invocation.
+
+#### Step 33 — Validate Kafka event ordering
 
 **Behavior:** LOCAL  
 
@@ -1103,12 +1205,13 @@ Offsets need not start at zero or match eventSequence numerically.
 
 Record orderingMatch after performing the comparison.
 
-#### Step 31 — Retrieve and validate MinIO event summaries
+#### Step 34 — Retrieve and validate MinIO event summaries
 
 **Behavior:** PAGINATION  
 **Service:** InfraGate MinIO adapter  
+**API:** MG3A1 — GET event summaries
 
-Read one prepared MinIO dataset summary page per invocation.
+Read one enriched MinIO dataset summary page per invocation.
 
 Require N event objects in the selected dataset. Compare the complete identity collection to the expected event IDs.
 
@@ -1117,10 +1220,14 @@ Reject missing or unexpected identities and inconsistent counts.
 Repeated writes to a single eventId may overwrite its object. The first Test verifies final objects, not an exactly-once
 write history.
 
-#### Step 32 — Retrieve and validate MinIO event details
+Apply the summary paging contract in Section 6.4. Use REPEAT_IMMEDIATELY for the next page.
+MinIO summary pages are in object-key order. Do not require their order to match eventSequence.
+
+#### Step 35 — Retrieve and validate MinIO event details
 
 **Behavior:** PER EVENT  
 **Service:** InfraGate MinIO adapter  
+**API:** MG3A2 — GET event details by event ID
 
 Retrieve details for each expected event ID.
 
@@ -1130,7 +1237,11 @@ Compare the logical event payload, not MinIO storage metadata or the complete st
 
 Record the selected-field validation result if performed.
 
-#### Step 33 — Validate MinIO logical event ordering
+Use index=0 and the details pagination contract; require exactly one normalized event item.
+Return REPEAT_IMMEDIATELY until all expected IDs have been checked, one REST call per invocation.
+InfraGate rejects malformed required storage metadata; fail on that API error, without new timestamp comparisons.
+
+#### Step 36 — Validate MinIO logical event ordering
 
 **Behavior:** LOCAL  
 
@@ -1143,23 +1254,22 @@ write order in object storage.
 
 Record the observed ordering result.
 
-If Step 33 succeeds, all normal event validation has completed.
-
+If Step 36 succeeds, all normal event validation has completed.
 
 ### 7.6 Teardown Step Contracts
 
-#### Step 34 — Disable Generator publication
+#### Step 37 — Disable Generator publication
 
 **Behavior:** SINGLE  
 **Service:** Generator  
 
 Repeat the publisher disable operation regardless of previous Test outcome.
 
-The same reusable Step implementation can be used at indexes 07, 19 and 34, but each occurrence has its own instance.
+The same reusable Step implementation can be used at indexes 7, 22 and 37, but each occurrence has its own instance.
 
 The operation must be safe when publication is already disabled. If publication could not be stopped, record a failure.
 
-#### Step 35 — Disable Ingestor consumption
+#### Step 38 — Disable Ingestor consumption
 
 **Behavior:** SINGLE  
 **Service:** Ingestor  
@@ -1168,9 +1278,9 @@ Repeat the consumer disable operation regardless of previous Test outcome.
 
 This prevents starting another event. Do not assume it stops a current event immediately.
 
-The same reusable implementation may be used at indexes 08, 21 and 35, with distinct Step instances.
+The same reusable implementation may be used at indexes 8, 24 and 38, with distinct Step instances.
 
-#### Step 36 — Verify Ingestor has stopped processing
+#### Step 39 — Verify Ingestor has stopped processing
 
 **Behavior:** POLLING  
 **Service:** Ingestor  
@@ -1184,34 +1294,38 @@ Ingestor state. Preserve failure information and the requirement for manual revi
 
 If safe state cannot be established within the limits, record the failure.
 
-#### Step 37 — Verify no Test-initiated Kafka preparation is active
+#### Step 40 — Verify no Test-initiated Kafka job remains active
 
 **Behavior:** POLLING, or local no-op if never attempted  
 **Service:** InfraGate Kafka adapter  
+**API:** KG2A2 — GET enrichment status
 
-If the Test never attempted Kafka preparation, complete without a REST call.
+If neither a Kafka Build nor Clean Job was attempted, complete without a REST call.
+Otherwise, query the selected resource's status, including after a timed-out or lost admission response.
+Poll with REPEAT_DELAY while status is ENRICHING or DELETING.
+READY and NOT_ENRICHED are non-active statuses; preserve observed diagnostics.
+FAILED is a terminal job failure: record it if not already recorded and retain failure evidence.
+An invalid response, failed query, timeout, or exhausted polling budget that prevents confirming safety fails the Step.
+Do not treat an initiating future's timeout as evidence that the remote job stopped.
+Do not submit any new or destructive job during teardown.
 
-Otherwise, query its preparation state and wait for any active operation to finish. This includes a submission whose
-REST response timed out.
-
-Do not infer that external preparation ended simply because its initiating future timed out.
-
-A non-active terminal preparation state allows this safety check to finish. Preserve any failure or diagnostic
-information. An inability to establish safe state is a failure.
-
-#### Step 38 — Verify no Test-initiated MinIO preparation is active
+#### Step 41 — Verify no Test-initiated MinIO job remains active
 
 **Behavior:** POLLING, or local no-op if never attempted  
 **Service:** InfraGate MinIO adapter  
+**API:** MG2A2 — GET enrichment status
 
-Apply the same safety rule to the selected MinIO preparation.
+If neither a MinIO Build nor Clean Job was attempted, complete without a REST call.
+Do not require an unknown dataset UUID for an operation never attempted.
+Otherwise, query the selected resource's status, including after a timed-out or lost admission response.
+Poll with REPEAT_DELAY while status is ENRICHING or DELETING.
+READY and NOT_ENRICHED are non-active statuses; preserve observed diagnostics.
+FAILED is a terminal job failure: record it if not already recorded and retain failure evidence.
+An invalid response, failed query, timeout, or exhausted polling budget that prevents confirming safety fails the Step.
+Do not treat an initiating future's timeout as evidence that the remote job stopped.
+Do not submit any new or destructive job during teardown.
 
-If the Test never attempted this preparation, complete without a REST call. Do not require an unknown dataset UUID for
-an operation never attempted.
-
-Confirm no Test-initiated MinIO preparation remains active. Preserve useful failure diagnostics.
-
-#### Step 39 — Generate and persist final report
+#### Step 42 — Generate and persist final report
 
 **Behavior:** REPORT  
 **Interface:** TestTestReport extends TaskReportStep extends TaskStep  
@@ -1234,27 +1348,22 @@ The next permitted Test performs its own required SETUP resets.
 
 ### 7.7 Integration Contracts
 
-Use the linked service specifications for the exact external API routes, DTOs, response codes, and health checks.
-Tester does not redefine those service contracts. The following table identifies the required operations.
+Use the linked service specifications for exact external API routes, DTOs, response codes, and health checks.
+Tester does not own or redefine those service contracts.
+
+#### 7.7.1 Generator and Ingestor
 
 | Service | Steps | Required capability |
 |---|---|---|
 | Generator | 1 | Service readiness or health. |
 | Generator | 4–6 | Scenario metadata, paginated event identities, original event details. |
-| Generator | 7, 17, 19, 34 | Runtime publisher enable or disable using the settings API. |
-| Generator | 18 | Synchronous publication with configured rate; validate completed result and published count. |
+| Generator | 7, 20, 22, 37 | Runtime publisher enable or disable using the settings API. |
+| Generator | 21 | Synchronous publication with configured rate; validate completed result and published count. |
 | Ingestor | 2 | Service readiness or health. |
-| Ingestor | 8, 15, 21, 35 | Runtime consumer enable or disable using the settings API. |
-| Ingestor | 9, 16, 20, 22, 36 | Operational state query, including current event and counters. |
+| Ingestor | 8, 18, 24, 38 | Runtime consumer enable or disable using the settings API. |
+| Ingestor | 9, 19, 23, 25, 39 | Operational state query, including current event and counters. |
 | Ingestor | 10–11 | Reset processing data and verify emptiness. |
-| Ingestor | 23 | Paginated successful event identities. |
-| InfraGate | 3 | Service readiness or health. |
-| InfraGate Kafka | 12–13 | Reset selected topic and verify emptiness. |
-| InfraGate MinIO | 14 | Delete selected dataset and verify empty confirmation. |
-| InfraGate Kafka | 24–25, 37 | Submit preparation and query its state. |
-| InfraGate MinIO | 26–27, 38 | Submit preparation and query its state. |
-| InfraGate Kafka | 28–29 | Prepared event summaries and paginated details by event ID. |
-| InfraGate MinIO | 31–32 | Prepared event summaries and paginated details by event ID. |
+| Ingestor | 26 | Paginated successful event identities. |
 
 Generator disabling is synchronous: it stops after any current event finishes and terminates the publication.
 Enabling permits a new publication; it does not resume a stopped publication.
@@ -1264,9 +1373,80 @@ Use the state query to verify the consumer is disabled and hasCurrentEvent is fa
 The valid normal stopped state is required before resetting Ingestor.
 An invalid or FAILED state is not repaired automatically.
 
-A successful preparation submission does not establish that prepared reads are ready.
-Poll the appropriate adapter until it reaches its ready state, or fail on a terminal failure or timeout.
-Record attempted submissions before sending them; even a timed-out request may start remote preparation.
+#### 7.7.2 InfraGate API Map
+
+The API IDs are stable references to the operations, even if a later version changes an HTTP path.
+Use the following paths relative to INFRAGATE_BASE_URL, without the old /infragate service prefix.
+
+See the [InfraGate README](https://github.com/orbartal/commerce-etlav-infra-gateway#readme),
+[Kafka adapter](https://github.com/orbartal/commerce-etlav-infra-gateway/blob/main/docs/infra-gate-kafka.md),
+and [MinIO adapter](https://github.com/orbartal/commerce-etlav-infra-gateway/blob/main/docs/infra-gate-minio.md).
+
+| API ID | Method | Path | Success | Purpose | Test Steps |
+|---|---|---|---:|---|---|
+| GG1A1 | GET | `/actuator/health` | 200 | Process health | Manual diagnostics only |
+| GG1A2 | GET | `/api/v1/state` | 200 | Global validity | 3 |
+| KG1A1 | GET | `/api/v1/kafka/topic/topics/{topic}/offsets` | 200 | Current Kafka offsets | Manual diagnostics only |
+| KG1A2 | GET | `/api/v1/kafka/topic/topics/{topic}/empty` | 200 | Check topic emptiness | 14 |
+| KG1A3 | DELETE | `/api/v1/kafka/topic/topics/{topic}/events` | 202 | Submit Kafka Clean Job | 12 |
+| KG2A1 | POST | `/api/v1/kafka/enrichment/topics/{topic}/prepare` | 202 | Submit Kafka Build Job | 27 |
+| KG2A2 | GET | `/api/v1/kafka/enrichment/topics/{topic}/status` | 200 | Kafka enrichment status | 13, 28, 40 |
+| KG3A1 | GET | `/api/v1/kafka/event/summary/topics/{topic}/events` | 200 | Paginated Kafka event IDs | 31 |
+| KG3A2 | GET | `/api/v1/kafka/event/details/topics/{topic}/events/{eventId}` | 200 | Paginated matching Kafka records | 32 |
+| MG1A1 | GET | `/api/v1/minio/storage/buckets` | 200 | Paginated bucket names | Manual diagnostics only |
+| MG1A2 | GET | `/api/v1/minio/storage/buckets/{bucket}/datasets` | 200 | Paginated dataset UUIDs | Manual diagnostics only |
+| MG1A3 | GET | `/api/v1/minio/storage/buckets/{bucket}/datasets/{datasetId}/empty` | 200 | Check dataset emptiness | 17 |
+| MG1A4 | DELETE | `/api/v1/minio/storage/buckets/{bucket}/datasets/{datasetId}/events` | 202 | Submit MinIO Clean Job | 15 |
+| MG2A1 | POST | `/api/v1/minio/enrichment/buckets/{bucket}/datasets/{datasetId}/prepare` | 202 | Submit MinIO Build Job | 29 |
+| MG2A2 | GET | `/api/v1/minio/enrichment/buckets/{bucket}/datasets/{datasetId}/status` | 200 | MinIO enrichment status | 16, 30, 41 |
+| MG3A1 | GET | `/api/v1/minio/event/summary/buckets/{bucket}/datasets/{datasetId}/events` | 200 | Paginated MinIO event IDs | 34 |
+| MG3A2 | GET | `/api/v1/minio/event/details/buckets/{bucket}/datasets/{datasetId}/events/{eventId}` | 200 | Paginated matching MinIO event | 35 |
+
+The first Test uses 13 distinct InfraGate operations. The other four support manual investigation.
+The four manual APIs do not require additional TaskSteps.
+Kafka scopes use topic; MinIO scopes use bucket and datasetId.
+All four admission commands have no request body, no query parameters, and an empty HTTP 202 success response.
+The literal Build Job path suffix is `prepare`, even though the shared terminology is enrichment.
+Use index and size only for the paginated APIs; see Section 6.4 for event retrieval.
+The independent emptiness APIs return the requested scope identity and the Boolean property empty.
+The status queries return the scope identity, status, totalCount, and optional message.
+
+#### 7.7.3 InfraGate Job Lifecycle
+
+InfraGate owns the SQL enrichment index, global validity flag, and asynchronous background worker.
+Tester neither writes these tables nor modifies InfraGate's state or enrichment status.
+The shared `EnrichmentStatus` enum is:
+
+| Status | Meaning | totalCount |
+|---|---|---|
+| NOT_ENRICHED | No usable enrichment, including after successful cleanup | null |
+| ENRICHING | Build Job in progress | null |
+| READY | Complete usable enrichment | Exact indexed count |
+| DELETING | Clean Job in progress; existing index is unusable | null |
+| FAILED | Operation failed or enrichment became invalid | null |
+
+Only READY is enabled for event retrieval, subject also to global validity.
+InfraGate's internal isEnable flag is not part of the REST response.
+An HTTP 200 status response may legitimately report FAILED; this is not a successful job.
+
+| Job | Admission | Poll while | Success |
+|---|---|---|---|
+| Kafka Clean | KG1A3 (202) | KG2A2: DELETING | NOT_ENRICHED, then KG1A2 empty=true |
+| MinIO Clean | MG1A4 (202) | MG2A2: DELETING | NOT_ENRICHED, then MG1A3 empty=true |
+| Kafka Build | KG2A1 (202) | KG2A2: ENRICHING | READY and expected totalCount |
+| MinIO Build | MG2A1 (202) | MG2A2: ENRICHING | READY and expected totalCount |
+
+Do not submit overlapping jobs; conflicts return HTTP 409. InfraGate does not queue an additional accepted job.
+Each submission Step records the attempt before sending the command.
+A timed-out or lost HTTP response does not prove that the job did not start.
+Polling is a separate Step; each invocation makes one status query and uses REPEAT_DELAY when appropriate.
+
+The worker writes the running status at startup of the job, not during HTTP admission.
+MVP accepts a brief interval in which status can still expose the preceding persisted state.
+The status query is not a job-ID-based acknowledgment; do not add a new job reservation or synchronization protocol.
+The independent emptiness and expected-count checks remain mandatory.
+If an unexpected status, unresolved operation conflict, or later inconsistency is detected, fail and retain evidence.
+A transient previous-state race is an accepted limitation, not a guarantee of exact job correlation.
 
 For each external paginated response, verify count metadata and requested items using the service's contract.
 Continue one page at a time until complete, checking consistency with the expected count.
@@ -1280,8 +1460,8 @@ Store sufficient data in TaskDataService for the following operations:
 - Expected logical eventSequence series and details-retrieval progress.
 - Publication response and observed published count.
 - Ingestor state, all four counters, and observed identity validation.
-- Kafka and MinIO preparation attempt indicators and observed results.
-- Prepared event summaries, selected fields, Kafka positions, and MinIO logical ordering.
+- Separate Kafka and MinIO Build and Clean Job attempt indicators, observed statuses, counts, and failure diagnostics.
+- Event summary pages, selected original fields, Kafka positions, and MinIO logical ordering.
 - Paging cursors, accepted comparison results, and useful diagnostics.
 
 Store intermediate results only in memory in MVP.
@@ -1295,13 +1475,12 @@ The final report records the observed validation results, including diagnostics 
 No Kafka or MinIO destructive cleanup occurs in teardown.
 An unsuccessful Test remains unreviewed and requires manual investigation and recovery.
 
-### 7.10 Test diagram
+### 7.10 Test Diagram
 
-First Test: Event Processing Subsystem. \
-The first test involves four microservices and two infrastructure services: \
-Microservices (Tester, InfraGate, Generator, Ingestor) and  infrastructure services (Kafka and MinIO). \
-The Tester uses REST APIs, while Kafka and MinIO provide their own APIs protocols. \
-The other microservices use different APIs protocols depending on the services they communicate with. \
+First Test: Event Processing Subsystem.
+The Test involves four microservices (Tester, InfraGate, Generator, Ingestor) and two infrastructure services.
+Tester uses REST APIs. Kafka and MinIO use their native protocols.
+The lines show communication, not entity references.
 
 The Tester initiates the test, waits for event processing to complete, and then validates the results. \
 The Tester never communicates directly with Kafka or MinIO. \
@@ -1331,7 +1510,7 @@ flowchart TB
 
         subgraph FS["InfraGate Service"]
             F[InfraGate]
-            FN["Enriched SQL Index<br/>Dataset IDs / Event IDs<br/>Kafka Admin API: inspect / reset"]
+            FN["Enrichment SQL indexes<br/>Topics / Buckets / Datasets / Event IDs<br/>Build and Clean Jobs"]
         end
 
         K[(Kafka)]
@@ -1339,19 +1518,21 @@ flowchart TB
 
         T -.->|1 - GET: Health / Scenario / Events| G
         T -.->|2 - GET: Health / State / Event IDs| I
-        T -.->|3 - GET: Health / Status / Events| F
+        T -.->|3 - GET: Validity / Status / Empty / Events| F
 
         T -->|4 - POST: Publisher Control / Publish| G
         T -->|5 - POST: Consumer Control / Reset| I
-        T -->|6 - POST / DELETE: Reset / Prepare / Delete| F
+        T -->|6 - DELETE / POST: Clean / Build| F
 
-        F -.->|7 - GET / LIST: Event Objects| M
-        F -->|8 - DELETE: Dataset Objects| M
+        F -.->|7 - Kafka Admin: Query offsets| K
+        F -->|8 - Kafka Admin: Delete records| K
+        F -.->|9 - S3 LIST / GET: Event objects| M
+        F -->|10 - S3 DELETE: Dataset objects| M
 
-        G -->|9 - Publish: Original Events| K
-        K -.->|10 - Consume: Original Events| I
-        I -->|11 - PUT: Store Event Objects| M
-        K -.->|12 - Consume: Enrichment / Validation| F
+        G -->|11 - Publish: Original events| K
+        K -.->|12 - Consume: Original events| I
+        I -->|13 - S3 PUT: Store event objects| M
+        K -.->|14 - Consume: Enrichment / Details| F
     end
 
     subgraph LEGEND["Legend"]
@@ -1365,6 +1546,8 @@ flowchart TB
         subgraph KAFKA["Kafka Client"]
             KP[Publisher] -->|Publish| KB[(Kafka)]
             KB -.->|Consume| KC[Consumer]
+            KA[Admin client] -->|Delete records| KB
+            KA -.->|Query offsets| KB
         end
 
         subgraph S3["MinIO S3 API"]
@@ -1391,11 +1574,138 @@ flowchart TB
     class K,M,LI,KB,S2 infra
     class TN,GN,IN,FN,LN note
 
-    linkStyle 0,1,2,3,4,5,12,13 stroke:#2563eb,stroke-width:2px
-    linkStyle 8,9,11,14,15 stroke:#ea580c,stroke-width:2px
-    linkStyle 6,7,10,16,17 stroke:#16a34a,stroke-width:2px
+    linkStyle 0,1,2,3,4,5,14,15 stroke:#2563eb,stroke-width:2px
+    linkStyle 6,7,10,11,13,16,17,18,19 stroke:#ea580c,stroke-width:2px
+    linkStyle 8,9,12,20,21 stroke:#16a34a,stroke-width:2px
 ```
 
+
+### 7.11 E2E Sequence Diagram
+
+The successful path shows both adapters' Clean and Build Jobs and their independent polling Steps.
+Step numbers denote logical Steps; the loop blocks represent repeated invocations.
+The parallel branches represent InfraGate's background worker and Tester's status polling, not parallel TaskSteps.
+A failure skips remaining ON_SUCCESS Steps and permits eligible ALWAYS Teardown Steps.
+
+```mermaid
+sequenceDiagram
+    participant T as Tester
+    participant G as Generator
+    participant I as Ingestor
+    participant F as InfraGate
+    participant K as Kafka
+    participant M as MinIO
+
+    Note over T,M: SETUP - Steps 1-20
+    Note over T,I: Steps 1-2 - Generator and Ingestor readiness
+    T->>F: 3 - GG1A2 GET state
+    F-->>T: valid=true
+    Note over T,G: Steps 4-6 - Retrieve Scenario and expected events
+    T->>G: 7 - Disable publication
+    T->>I: 8 - Disable consumption
+    T->>I: 9 - Poll until stopped and valid
+    T->>I: 10 - Reset processing data
+    T->>I: 11 - Verify event registry is empty
+    T->>F: 12 - KG1A3 submit Clean Job
+    F-->>T: 202 Accepted
+    par Kafka Clean Job
+        F->>K: Delete records and verify emptiness
+        Note over F: Delete Kafka SQL index and parent
+    and Step 13 - Separate cleanup polling
+        loop Wait for completion
+            T->>F: KG2A2 GET status
+            F-->>T: Current status; require NOT_ENRICHED to finish
+        end
+    end
+    T->>F: 14 - KG1A2 GET empty
+    F-->>T: empty=true
+    T->>F: 15 - MG1A4 submit MinIO Clean Job
+    F-->>T: 202 Accepted
+    par MinIO Clean Job
+        F->>M: Delete dataset objects and verify emptiness
+        Note over F: Delete MinIO SQL index and parent
+    and Step 16 - Separate cleanup polling
+        loop Wait for completion
+            T->>F: MG2A2 GET status
+            F-->>T: Current status; require NOT_ENRICHED to finish
+        end
+    end
+    T->>F: 17 - MG1A3 GET empty
+    F-->>T: empty=true
+    T->>I: 18 - Enable consumption
+    T->>I: 19 - Poll until running and valid
+    T->>G: 20 - Enable publication
+
+    Note over T,M: SCENARIO - Steps 21-36
+    T->>G: 21 - Publish selected Scenario
+    G->>K: Publish original events
+    K-->>I: Consume original events
+    I->>M: S3 PUT event objects
+    G-->>T: Publication result
+    T->>G: 22 - Disable publication
+    T->>I: 23 - Poll expected unique-event count
+    T->>I: 24 - Disable consumption
+    T->>I: 25 - Verify stopped and validate counters
+    T->>I: 26 - Retrieve and validate event IDs
+    T->>F: 27 - KG2A1 submit Build Job
+    F-->>T: 202 Accepted
+    par Kafka Build Job
+        K-->>F: Scan records in offset order
+        Note over F: Build and commit Kafka SQL index
+    and Step 28 - Separate enrichment polling
+        loop Wait for completion
+            T->>F: KG2A2 GET status
+            F-->>T: Current status; require READY to finish
+        end
+    end
+    T->>F: 29 - MG2A1 submit MinIO Build Job
+    F-->>T: 202 Accepted
+    par MinIO Build Job
+        F->>M: S3 list dataset object keys
+        Note over F: Build and commit MinIO SQL index
+    and Step 30 - Separate enrichment polling
+        loop Wait for completion
+            T->>F: MG2A2 GET status
+            F-->>T: Current status; require READY to finish
+        end
+    end
+    loop Step 31 - Kafka summary pages
+        T->>F: KG3A1 GET event IDs
+        F-->>T: Ordered page
+    end
+    loop Step 32 - Kafka details for expected IDs
+        T->>F: KG3A2 GET event details
+        K-->>F: Read exact record offsets
+        F-->>T: Payload and Kafka metadata
+    end
+    Note over T: 33 - Validate Kafka ordering
+    loop Step 34 - MinIO summary pages
+        T->>F: MG3A1 GET event IDs
+        F-->>T: IDs in object-key order
+    end
+    loop Step 35 - MinIO details for expected IDs
+        T->>F: MG3A2 GET event details
+        F->>M: S3 GET event object
+        M-->>F: Stored event object
+        F-->>T: Payload and MinIO metadata
+    end
+    Note over T: 36 - Sort by eventSequence and validate logical order
+
+    Note over T,M: TEARDOWN - Steps 37-42
+    T->>G: 37 - Disable publication
+    T->>I: 38 - Disable consumption
+    T->>I: 39 - Poll until processing stops
+    opt Step 40 - Kafka job attempted
+        T->>F: KG2A2 - Poll until no active Kafka job
+    end
+    opt Step 41 - MinIO job attempted
+        T->>F: MG2A2 - Poll until no active MinIO job
+    end
+    Note over T: 42 - Generate and persist final report
+```
+
+Publication and consumption may interleave. InfraGate's worker can start before the HTTP 202 reaches Tester.
+The diagram illustrates the successful path; polling failures and the previous-state limitation are defined in Section 7.7.
 
 ## 8. Persistence and Recovery
 
@@ -1568,14 +1878,22 @@ Marking a Task reviewed does not change its original outcome, report, or timesta
 
 For an unsuccessful Test, the user must investigate and restore safe conditions before marking it reviewed:
 
-1. Read the Task progress, report, and application logs.
+1. Read the Task progress, report, and application logs; preserve useful failure evidence before cleanup.
 2. Stop Generator publication and disable Ingestor consumption where necessary.
-3. Verify that any current Ingestor event and relevant InfraGate preparations are no longer active.
-4. Resolve invalid Ingestor conditions manually according to its service contract.
-5. Restore the affected Kafka topic, MinIO dataset, and Ingestor tracking data through their approved APIs.
-6. Preserve unrelated data and Generator source data.
-7. Optionally save a Task note describing the recovery.
-8. Mark the completed Task reviewed using the REST review endpoint.
+3. Verify no current Ingestor event remains active and investigate attempted InfraGate Build and Clean Jobs.
+4. Restore invalid Ingestor or InfraGate manually under their service contracts; InfraGate validity requires a successful restart.
+5. Use GG1A2 to confirm validity and KG2A2/MG2A2 to inspect statuses and wait for active jobs to stop.
+6. If necessary, clean the affected Kafka topic via KG1A3, poll KG2A2, and verify emptiness via KG1A2.
+7. If necessary, clean the affected MinIO dataset via MG1A4, poll MG2A2, and verify emptiness via MG1A3.
+8. Reset Ingestor tracking data only after valid quiescence. Keep all cleanup operations sequential.
+9. Preserve unrelated data and Generator source data throughout recovery.
+10. Optionally save a Task note describing the recovery.
+11. Mark the completed Task reviewed using the REST review endpoint.
+
+The cleanup commands are asynchronous, including when called by an operator.
+Wait for NOT_ENRICHED and verify source emptiness after each relevant Clean Job.
+Use the General health, Kafka offset, and MinIO listing APIs for manual diagnostics as appropriate.
+Investigate any conflict or FAILED status; do not assume the original job was cancelled or automatically resumed.
 
 Only the operator confirms that the external environment is safe.
 Tester does not verify that manual cleanup actually occurred merely because the flag becomes true.
@@ -1709,20 +2027,20 @@ Example of the stored error-map structure (illustrative subset):
 }
 ```
 
-A normal complete 39-Step report includes all 39 names.
+A normal complete 42-Step report includes all 42 names.
 The example demonstrates map shapes, not a complete report.
 A missing repeat entry indicates an uninvoked Step only when the available execution history is complete.
 
 ### 9.4 Test Phases
 
-For the first Test, the report expands TestPhases(18, 33) into:
+For the first Test, the report expands TestPhases(21, 36) into:
 
 ```json
 {
   "phases": {
-    "setup": { "start": 1, "end": 17 },
-    "scenario": { "start": 18, "end": 33 },
-    "teardown": { "start": 34, "end": 39 }
+    "setup": { "start": 1, "end": 20 },
+    "scenario": { "start": 21, "end": 36 },
+    "teardown": { "start": 37, "end": 42 }
   }
 }
 ```
@@ -1782,6 +2100,8 @@ Do not return an invented zero for an unobserved count.
 An early failure can therefore leave later subsections absent.
 For example, a Kafka identity failure may omit fieldsMatch, orderingMatch, and the whole MinIO subsection.
 The report is not required to collect discrepancies from skipped checks.
+Use existing Step comments and errors for observed Build or Clean Job failures, statuses and relevant diagnostics.
+No new top-level report fields or report schema are required for InfraGate job execution.
 
 ### 9.6 Minimal Reports and Startup Repair
 
@@ -1886,7 +2206,7 @@ Successful response, HTTP 200:
   "name": "test simple events",
   "type": "TEST",
   "description": "Verify the event pipeline from Generator through Kafka and Ingestor to MinIO.",
-  "numberOfSteps": 39
+  "numberOfSteps": 42
 }
 ```
 
@@ -1909,7 +2229,7 @@ Successful response, HTTP 200:
       "name": "test simple events",
       "type": "TEST",
       "description": "Verify the event pip...",
-      "numberOfSteps": 39
+      "numberOfSteps": 42
     }
   ]
 }
@@ -1963,11 +2283,11 @@ Successful response, HTTP 200, for an active Task:
   "taskId": "a7f00000-0000-4000-8000-000000000042",
   "scenarioId": "550e8400-e29b-41d4-a716-446655440000",
   "scenarioName": "test simple events",
-  "numberOfSteps": 39,
+  "numberOfSteps": 42,
   "trigger": "REST_API",
   "status": "RUNNING_SUCCESSFULLY",
   "reviewed": false,
-  "stepIndex": 20,
+  "stepIndex": 23,
   "stepName": "Wait for expected Ingestor unique-event count",
   "startedAt": "2026-12-25T15:00:00Z",
   "endedAt": null
@@ -1994,11 +2314,11 @@ Successful response, HTTP 200:
       "taskId": "a7f00000-0000-4000-8000-000000000042",
       "scenarioId": "550e8400-e29b-41d4-a716-446655440000",
       "scenarioName": "test simple events",
-      "numberOfSteps": 39,
+      "numberOfSteps": 42,
       "trigger": "MAVEN_TEST",
       "status": "COMPLETED_UNSUCCESSFULLY",
       "reviewed": false,
-      "stepIndex": 39,
+      "stepIndex": 42,
       "stepName": "Generate and persist final report",
       "startedAt": "2026-12-25T15:00:00Z",
       "endedAt": "2026-12-25T15:10:00Z"
@@ -2042,7 +2362,7 @@ The error reference arrays and detail map follow Section 9.
 The two Test-specific sections apply only to the relevant Task types.
 If a minimal report cannot establish an observation or historical phase boundary reliably, do not fabricate one.
 
-The following is a complete example response for the first 39-Step Test.
+The following is a complete example response for the first 42-Step Test.
 This example failed at Step 9, skipped remaining normal Steps, and ran eligible teardown Steps.
 
 ```json
@@ -2050,13 +2370,13 @@ This example failed at Step 9, skipped remaining normal Steps, and ran eligible 
   "scenario": {
     "uuid": "550e8400-e29b-41d4-a716-446655440000",
     "name": "test simple events",
-    "number_of_steps": 39
+    "number_of_steps": 42
   },
   "task": {
     "uuid": "a7f00000-0000-4000-8000-000000000042",
     "trigger": "MAVEN_TEST",
     "status": "COMPLETED_UNSUCCESSFULLY",
-    "step_index": 39,
+    "step_index": 42,
     "start_time": "2026-12-25T15:00:00Z",
     "end_time": "2026-12-25T15:10:00Z",
     "errors": []
@@ -2064,22 +2384,22 @@ This example failed at Step 9, skipped remaining normal Steps, and ran eligible 
   "phases": {
     "setup": {
       "start": 1,
-      "end": 17
+      "end": 20
     },
     "scenario": {
-      "start": 18,
-      "end": 33
+      "start": 21,
+      "end": 36
     },
     "teardown": {
-      "start": 34,
-      "end": 39
+      "start": 37,
+      "end": 42
     }
   },
   "steps": {
     "names": {
       "1": "Check Generator readiness",
       "2": "Check Ingestor readiness",
-      "3": "Check InfraGate readiness",
+      "3": "Check InfraGate global validity",
       "4": "Retrieve Generator Scenario and expected dataset data",
       "5": "Retrieve expected event IDs from Generator",
       "6": "Retrieve expected event details from Generator",
@@ -2088,34 +2408,37 @@ This example failed at Step 9, skipped remaining normal Steps, and ran eligible 
       "9": "Verify Ingestor is stopped and valid",
       "10": "Reset Ingestor processing data",
       "11": "Verify Ingestor data is empty",
-      "12": "Reset selected Kafka topic through InfraGate",
-      "13": "Verify Kafka topic is empty",
-      "14": "Delete selected MinIO dataset and confirm emptiness",
-      "15": "Enable Ingestor consumption",
-      "16": "Verify Ingestor is running and valid",
-      "17": "Enable Generator publication",
-      "18": "Publish Generator Scenario and validate result",
-      "19": "Disable Generator publication",
-      "20": "Wait for expected Ingestor unique-event count",
-      "21": "Disable Ingestor consumption",
-      "22": "Verify Ingestor stopped and validate final counters",
-      "23": "Retrieve and validate Ingestor event identities",
-      "24": "Submit Kafka preparation through InfraGate",
-      "25": "Wait for Kafka preparation to complete",
-      "26": "Submit MinIO preparation through InfraGate",
-      "27": "Wait for MinIO preparation to complete",
-      "28": "Retrieve and validate Kafka event summaries",
-      "29": "Retrieve and validate Kafka event details",
-      "30": "Validate Kafka event ordering",
-      "31": "Retrieve and validate MinIO event summaries",
-      "32": "Retrieve and validate MinIO event details",
-      "33": "Validate MinIO logical event ordering",
-      "34": "Disable Generator publication",
-      "35": "Disable Ingestor consumption",
-      "36": "Verify Ingestor has stopped processing",
-      "37": "Verify no Test-initiated Kafka preparation is active",
-      "38": "Verify no Test-initiated MinIO preparation is active",
-      "39": "Generate and persist final report"
+      "12": "Submit Kafka Clean Job",
+      "13": "Wait for Kafka Clean Job",
+      "14": "Verify Kafka emptiness",
+      "15": "Submit MinIO Clean Job",
+      "16": "Wait for MinIO Clean Job",
+      "17": "Verify MinIO emptiness",
+      "18": "Enable Ingestor consumption",
+      "19": "Verify Ingestor is running and valid",
+      "20": "Enable Generator publication",
+      "21": "Publish Generator Scenario and validate result",
+      "22": "Disable Generator publication",
+      "23": "Wait for expected Ingestor unique-event count",
+      "24": "Disable Ingestor consumption",
+      "25": "Verify Ingestor stopped and validate final counters",
+      "26": "Retrieve and validate Ingestor event identities",
+      "27": "Submit Kafka Build Job",
+      "28": "Wait for Kafka Build Job",
+      "29": "Submit MinIO Build Job",
+      "30": "Wait for MinIO Build Job",
+      "31": "Retrieve and validate Kafka event summaries",
+      "32": "Retrieve and validate Kafka event details",
+      "33": "Validate Kafka event ordering",
+      "34": "Retrieve and validate MinIO event summaries",
+      "35": "Retrieve and validate MinIO event details",
+      "36": "Validate MinIO logical event ordering",
+      "37": "Disable Generator publication",
+      "38": "Disable Ingestor consumption",
+      "39": "Verify Ingestor has stopped processing",
+      "40": "Verify no Test-initiated Kafka job remains active",
+      "41": "Verify no Test-initiated MinIO job remains active",
+      "42": "Generate and persist final report"
     },
     "repeat": {
       "1": 1,
@@ -2127,12 +2450,12 @@ This example failed at Step 9, skipped remaining normal Steps, and ran eligible 
       "7": 1,
       "8": 1,
       "9": 2,
-      "34": 1,
-      "35": 1,
-      "36": 1,
       "37": 1,
       "38": 1,
-      "39": 1
+      "39": 1,
+      "40": 1,
+      "41": 1,
+      "42": 1
     },
     "comment": {
       "9": "Ingestor did not reach the required valid stopped condition."
@@ -2159,8 +2482,8 @@ This example failed at Step 9, skipped remaining normal Steps, and ran eligible 
 }
 ```
 
-All 39 defined Step names are present.
-Steps 10–33 have no repeat entry because normal execution stopped at Step 9.
+All 42 defined Step names are present.
+Steps 10–36 have no repeat entry because normal execution stopped at Step 9.
 The report does not claim that publication or any downstream validation occurred.
 
 ### 10.8 Task Review
@@ -2328,6 +2651,10 @@ No deployment hostnames or credentials are hard-coded in Java.
 Use the default execution limits in Section 4.8.
 The delayed repeat interval is fixed at 30 seconds for MVP.
 Client timeouts should cooperate with invocation timeout enforcement.
+For InfraGate, use the documented 20-second REST timeout and 5-minute Build/Clean Job timeout when sizing budgets.
+The defaults of 30 seconds per invocation and 20 polling invocations with fixed 30-second delays remain sufficient.
+The actual background job must finish within its own timeout; do not increase the REST request timeout to wait for it.
+Configure page-size from 1 through 1000 for InfraGate summary requests; the existing example size of 10 is an explicit override.
 
 ### 11.2 Scenario Registration Example
 
@@ -2355,7 +2682,7 @@ tester:
       name: "test simple events"
       description: "Verify the event pipeline from Generator through Kafka and Ingestor to MinIO."
       java-class: "SimpleEventsScenarioLogic"
-      number-of-steps: 39
+      number-of-steps: 42
       generator-scenario-id: "${GENERATOR_SCENARIO_ID}"
       events-per-second: 10
       kafka-topic: "${TEST_KAFKA_TOPIC}"
@@ -2401,6 +2728,9 @@ The names of concrete implementation classes and internal package subdivisions a
 Manager runs Tester and the required event pipeline components.
 Tester needs PostgreSQL and reachable Generator, Ingestor, and InfraGate APIs.
 Kafka and MinIO are accessed indirectly by Tester through InfraGate.
+The configured topic and bucket must exist; their creation belongs to Manager infrastructure initialization.
+InfraGate is a single service with shared validity and worker coordination across the adapters.
+Its operational state must be valid before the first Test's remote cleanup and enrichment can proceed.
 Configure service base URLs, credentials, readiness dependencies, and persistent database volumes in the deployment.
 
 Initialize static Scenario data using the Python SQL script.
@@ -2463,7 +2793,7 @@ Log sufficient information for investigation:
 - Start, accepted outcome, duration, timeout, limits, and failure transitions.
 - Relevant external service, dataset ID, and event ID when available.
 - Unique error UUID, underlying exception, and useful failure context.
-- Preparation attempts, state observations, admission decisions, and startup recovery.
+- Build and Clean Job attempts, API IDs, enrichment status observations, admission decisions, and startup recovery.
 
 The log may contain detailed exceptions, unlike the public error response.
 Avoid logging credentials or sensitive data unnecessarily.
@@ -2476,7 +2806,7 @@ Implement automated tests for these required contracts.
 
 | Area | Required validation |
 |---|---|
-| Scenario registration | Missing or inconsistent config/SQL/Java definitions fail startup; the first plan has 39 Steps. |
+| Scenario registration | Missing or inconsistent config/SQL/Java definitions fail startup; the first plan has 42 Steps. |
 | Admission | Simultaneous REST/Maven requests admit at most one Task; an unreviewed Task blocks later admission. |
 | Instances | Fresh Task UUIDs and distinct per-occurrence Step instances; repeats reuse the appropriate instance. |
 | Execution | One active invocation, correct indexes, explicit policy selection, nonblocking future completion. |
@@ -2492,10 +2822,14 @@ Implement automated tests for these required contracts.
 | Pagination | Defaults, deterministic order, consistent counts, short Scenario descriptions, valid empty pages. |
 | REST errors | Invalid UUID versus missing resource, conflict codes, common JSON body, separate Task note. |
 | State | Available idle, active, and blocked idle responses use correct Boolean/null/UUID values. |
-| E2E setup | Quiescence before resets, scoped cleanup, failed Ingestor requires manual recovery. |
+| E2E setup | GG1A2 requires valid=true; quiescence before resets; scoped cleanup; failed Ingestor requires manual recovery. |
+| E2E cleanup | Separate 202 admission, NOT_ENRICHED polling, and empty=true verification for each adapter. |
+| InfraGate errors | Job conflict, FAILED status, invalid service, request timeout, and mismatched counts fail normal execution. |
 | E2E validation | Exact identities, five fields, Kafka ordering, MinIO logical order, diagnostic consumed/stored counters. |
-| E2E preparation | Sequential preparation across adapters, stable data, timeout-aware safety checks. |
-| E2E teardown | Disable workers, verify quiescence, preserve data, always attempt final report. |
+| E2E enrichment | Sequential Kafka and MinIO Build Jobs, separate READY polling, exact counts, and stable data. |
+| E2E retrieval | Summary and per-ID paging, duplicate detection, missing detail errors, and MinIO object-key order. |
+| E2E teardown | Disable publication and consumption; poll attempted Build/Clean Jobs, including lost responses; preserve evidence. |
+| E2E reporting | All 42 names; phase boundaries 21 and 36; report Step 42; omit unobserved validations. |
 
 Run the complete event-only Test in the Manager Docker Compose environment.
 Exercise at least one successful execution and one unsuccessful execution requiring manual review.
@@ -2506,13 +2840,14 @@ Mock or stub async client responses for deterministic generic-executor and failu
 
 ### 14.1 Included in MVP
 
-- One registered event-only Test with 39 logical Steps.
+- One registered event-only Test with 42 logical Steps.
 - A generic, sequential asynchronous Task executor and reusable Step contracts.
 - Explicit failure-handling policies and bounded invocation limits.
 - One active Task across REST and Maven/JUnit triggers.
 - PostgreSQL Scenario, Task, and Report ownership.
 - In-memory intermediate data, invocation counts, and errors.
-- Unified prepared Kafka and MinIO reads through InfraGate.
+- Shared InfraGate validity, asynchronous Build and Clean Jobs, and unified Kafka and MinIO paginated reads.
+- Separate submission, polling, and emptiness verification Steps for each cleanup.
 - Fail-fast selected-field and identity validation.
 - Final JSONB reports, manual review, and startup interruption handling.
 - Ten REST operations with standard pagination and error responses.
@@ -2522,6 +2857,7 @@ Mock or stub async client responses for deterministic generic-executor and failu
 - Additional Scenario types, automated cleanup Tasks, and more advanced recovery.
 - Parallel Tasks, parallel Step operations, scheduling, and queueing.
 - Pause, continuation, cancellation, or durable execution resumption.
+- Job completion notifications, explicit job correlation, and automatic recovery in later InfraGate/Tester versions.
 - More efficient batch retrieval and validation of full payloads or all mismatches.
 - Durable Step invocation history, richer error details, and partial/live reports.
 - Search, filters, selectable sorting, and richer operational queries.
@@ -2544,7 +2880,7 @@ The current priority is a working, demonstrable first event-processing pipeline.
 ### 14.4 Documentation Contracts
 
 This README integrates the approved Task Execution, Test Lifecycle, Event Validation, Persistence, Reports, REST APIs,
-and First E2E Test Step Plan design summaries.
+and First E2E Test Step Plan design summaries, aligned with the finalized InfraGate Kafka and MinIO specifications.
 
 The latest approved design supersedes older definitions for Tester.
 Each external service's README remains authoritative for its REST paths, request and response schemas, and behavior.
